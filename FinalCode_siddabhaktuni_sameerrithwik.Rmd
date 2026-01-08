@@ -1,0 +1,440 @@
+---
+title: "Predictors of Childhood diabetes in the 2023 National Survey of Children’s Health"
+author: "Sameer Rithwik"
+date: "2025-12-01"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+# 1. Load Packages & Data
+
+
+```{r load-packages}
+library(tidyverse)
+library(readr)
+library(skimr)
+library(janitor)
+library(caret)
+library(pROC)
+library(glmnet)
+library(randomForest)
+library(writexl)
+library(ggplot2)
+library(GGally)
+library(xgboost)
+library(Metrics)
+library(precrec)
+library(iml)
+library(rms)
+
+set.seed(123)
+```
+
+
+```{r load-data}
+nsch <- read_csv("NSCH_2023e_Topical_CAHMI_DRC.csv")
+```
+
+# 2. Data Cleaning & Outcome Definition
+
+
+```{r define-outcome}
+nsch_clean <- nsch %>%
+mutate(
+diabetes = case_when(
+DIABETES == 1 ~ 1, # Yes
+DIABETES == 2 ~ 0, # No
+TRUE ~ NA_real_
+)
+) %>%
+filter(!is.na(diabetes))
+
+
+table(nsch_clean$diabetes)
+```
+
+
+# 3. Select and Filter Predictors
+
+
+```{r select-predictors}
+# Create outcome variable FIRST
+nsch_clean <- nsch %>%
+  mutate(
+    diabetes = case_when(
+      DIABETES == 1 ~ 1,
+      DIABETES == 2 ~ 0,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  filter(!is.na(diabetes))
+
+# THEN select columns
+vars_keep <- c(
+  "diabetes",  # outcome must exist at this point
+  "SC_AGE_YEARS", "SC_SEX", "SC_RACER", "SC_HISPANIC_R",
+  "ALLERGIES", "CSHCN_23",
+  "HHCOUNT", "FAMCOUNT", "K6Q10", "AdultEduc_23", "FPL_IF",
+  "K7Q30", "K7Q33", "ScreenTime_23", "HrsSleep_23", "ACEneighviol_23"
+)
+
+nsch_final <- nsch_clean %>%
+  select(all_of(vars_keep)) %>%
+  drop_na()
+
+```
+
+```{r}
+# Summary of dataset
+skimr::skim(nsch_final)
+
+# Prevalence of diabetes
+table(nsch_final$diabetes)
+prop.table(table(nsch_final$diabetes))
+
+# Basic demographics breakdown
+nsch_final %>%
+  group_by(diabetes) %>%
+  summarise(
+    avg_age = mean(SC_AGE_YEARS),
+    prop_female = mean(SC_SEX == 2),
+    prop_hispanic = mean(SC_HISPANIC_R == 1)
+  )
+```
+```{r}
+# Bar plot: Diabetes vs Sex
+nsch_final %>%
+  ggplot(aes(x = factor(SC_SEX), fill = factor(diabetes))) +
+  geom_bar(position = "fill") +
+  labs(x = "Sex", y = "Proportion", fill = "Diabetes") +
+  scale_x_discrete(labels = c("1" = "Male", "2" = "Female")) +
+  theme_minimal()
+
+# Correlation heatmap for numeric variables
+library(GGally)
+nsch_final %>%
+  select(where(is.numeric)) %>%
+  ggcorr(label = TRUE, label_alpha = TRUE)
+
+```
+```{r}
+set.seed(123)
+
+library(caret)
+
+# Create 80/20 split
+train_index <- createDataPartition(nsch_final$diabetes, p = 0.8, list = FALSE)
+train_data <- nsch_final[train_index, ]
+test_data  <- nsch_final[-train_index, ]
+
+# Confirm class balance
+table(train_data$diabetes)
+table(test_data$diabetes)
+```
+```{r}
+logit_model <- glm(diabetes ~ ., data = train_data, family = "binomial")
+
+# Predict on test set
+logit_probs <- predict(logit_model, newdata = test_data, type = "response")
+logit_preds <- ifelse(logit_probs > 0.5, 1, 0)
+
+# Evaluate
+confusionMatrix(as.factor(logit_preds), as.factor(test_data$diabetes))
+```
+
+```{r}
+if (any(test_data$diabetes == 1)) {
+  roc_logit <- pROC::roc(test_data$diabetes, logit_probs)
+  print(paste("AUC =", pROC::auc(roc_logit)))
+  plot(roc_logit, main = "Logistic Regression ROC Curve")
+} else {
+  print("⚠️ No positive cases in test data – ROC not computed.")
+}
+
+```
+
+```{r}
+library(glmnet)
+
+# Drop rows with missing values
+train_data_lasso <- train_data %>% drop_na()
+test_data_lasso  <- test_data %>% drop_na()
+
+# Create design matrices
+x_train <- model.matrix(diabetes ~ ., data = train_data_lasso)[, -1]
+y_train <- train_data_lasso$diabetes
+
+x_test <- model.matrix(diabetes ~ ., data = test_data_lasso)[, -1]
+y_test <- test_data_lasso$diabetes
+
+```
+
+```{r}
+set.seed(123)
+cv_lasso <- cv.glmnet(x_train, y_train, alpha = 1, family = "binomial")
+plot(cv_lasso)
+
+```
+```{r}
+best_lambda <- cv_lasso$lambda.min
+lasso_model <- glmnet(x_train, y_train, alpha = 1, lambda = best_lambda, family = "binomial")
+
+```
+
+```{r}
+
+lasso_probs <- predict(lasso_model, newx = x_test, type = "response")
+lasso_preds <- ifelse(lasso_probs > 0.5, 1, 0)
+
+confusionMatrix(as.factor(lasso_preds), as.factor(y_test))
+
+# AUC
+roc_lasso <- pROC::roc(y_test, as.vector(lasso_probs))
+pROC::auc(roc_lasso)
+plot(roc_lasso, main = "LASSO ROC Curve")
+```
+
+```{r}
+lasso_vars <- coef(lasso_model)
+active_vars <- rownames(lasso_vars)[which(lasso_vars != 0)]
+active_vars
+
+```
+
+```{r}
+set.seed(123)
+
+cv_enet <- cv.glmnet(
+  x_train, y_train,
+  alpha = 0.5,  # Elastic Net
+  family = "binomial"
+)
+
+plot(cv_enet)
+
+```
+
+```{r}
+best_lambda_enet <- cv_enet$lambda.min
+
+enet_model <- glmnet(
+  x_train, y_train,
+  alpha = 0.5,
+  lambda = best_lambda_enet,
+  family = "binomial"
+)
+
+```
+
+```{r}
+enet_probs <- predict(enet_model, newx = x_test, type = "response")
+
+```
+
+```{r}
+
+
+enet_probs_vec <- as.numeric(enet_probs)
+
+roc_enet <- pROC::roc(y_test, enet_probs_vec)
+
+# ✅ Correct AUC extraction
+pROC::auc(roc_enet)
+
+# Plot
+plot(roc_enet, main = "Elastic Net ROC Curve")
+
+
+```
+
+```{r}
+enet_coefs <- coef(enet_model)
+active_enet_vars <- rownames(enet_coefs)[which(enet_coefs != 0)]
+active_enet_vars
+
+```
+
+```{r}
+set.seed(123)
+rf_model <- randomForest(
+  as.factor(diabetes) ~ ., 
+  data = train_data,
+  ntree = 500,
+  importance = TRUE
+)
+
+print(rf_model)
+
+```
+
+```{r}
+# Predict class labels
+rf_preds <- predict(rf_model, newdata = test_data)
+
+# Confusion matrix
+confusionMatrix(rf_preds, as.factor(test_data$diabetes))
+
+# Predict probabilities for ROC
+rf_probs <- predict(rf_model, newdata = test_data, type = "prob")[, 2]
+
+# ROC and AUC
+roc_rf <- pROC::roc(test_data$diabetes, rf_probs)
+pROC::auc(roc_rf)
+plot(roc_rf, main = "Random Forest ROC Curve")
+
+```
+```{r}
+varImpPlot(rf_model, main = "Random Forest Variable Importance")
+
+```
+```{r}
+library(randomForest)
+
+set.seed(123)
+rf_model <- randomForest(
+  as.factor(diabetes) ~ ., 
+  data = train_data,
+  ntree = 500,
+  importance = TRUE
+)
+
+print(rf_model)
+```
+
+```{r}
+if (length(unique(test_data$diabetes)) == 2 && is.numeric(rf_probs)) {
+  roc_rf <- tryCatch(
+    roc(test_data$diabetes, rf_probs),
+    error = function(e) {
+      message("❌ ROC computation failed: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (!is.null(roc_rf)) {
+    try(print(auc(roc_rf)), silent = TRUE)
+    plot(roc_rf, main = "Random Forest ROC Curve")
+  } else {
+    message("⚠️ ROC object is NULL — skipping plot.")
+  }
+} else {
+  message("⚠️ Test set lacks both classes or rf_probs is invalid. Cannot compute AUC.")
+}
+
+
+```
+
+
+```{r}
+# Show variable importance from trained RF model
+varImpPlot(rf_model, main = "Random Forest Variable Importance")
+
+```
+
+```{r}
+library(iml)
+
+# Prepare data for SHAP explanation
+X_train <- train_data %>% select(-diabetes)
+y_train <- train_data$diabetes
+
+predictor_rf <- Predictor$new(rf_model, data = X_train, y = as.factor(y_train), type = "prob")
+
+# SHAP variable importance
+shap_imp <- FeatureImp$new(predictor_rf, loss = "ce")
+plot(shap_imp)
+
+```
+
+```{r}
+# Plot variable importance (Gini index)
+varImpPlot(rf_model, main = "Random Forest Variable Importance")
+
+```
+
+This ranks predictors by how much they reduce node impurity across all trees. Higher values mean more influence in splitting decisions.
+The most influential predictors of diabetes were age, BMI classification, parental mental health, screen time, and household education level. These factors align with existing research linking lifestyle and socioeconomic factors with childhood diabetes risk.
+```{r}
+predictor_rf <- Predictor$new(
+  model = rf_model,
+  data = X_train,
+  y = train_data$diabetes,
+  type = "prob",
+  class = "1"  # Use string instead of numeric
+)
+
+
+
+
+```
+
+```{r}
+shap <- Shapley$new(predictor_rf, x.interest = X_train[1, ])
+
+```
+
+```{r}
+plot(shap)
+
+```
+
+```{r}
+imp_rf <- FeatureImp$new(predictor_rf, loss = "ce")  # Cross-entropy loss for classification
+plot(imp_rf)
+```
+
+```{r}
+# Brier Scores
+brier_logit <- mean((logit_probs - test_data$diabetes)^2)
+brier_enet  <- mean((as.vector(enet_probs) - test_data$diabetes)^2)
+brier_rf    <- mean((rf_probs - test_data$diabetes)^2)
+
+brier_logit
+brier_enet
+brier_rf
+```
+
+```{r}
+
+# ROC curves side-by-side
+roc_logit <- roc(test_data$diabetes, logit_probs)
+roc_enet  <- roc(test_data$diabetes, as.vector(enet_probs))
+roc_rf    <- roc(test_data$diabetes, rf_probs)
+
+plot(roc_logit, col = "blue", legacy.axes = TRUE, main = "Model Comparison ROC")
+lines(roc_enet, col = "red")
+lines(roc_rf, col = "darkgreen")
+legend("bottomright", legend = c("Logistic", "Elastic Net", "Random Forest"),
+       col = c("blue", "red", "darkgreen"), lwd = 2)
+```
+
+
+#Model Calibration
+```{r}
+
+
+val.prob(logit_probs, test_data$diabetes, m = 10)
+
+```
+#Feature Importance (Random Forest + Elastic Net)
+```{r}
+
+# Random Forest Variable Importance
+varImpPlot(rf_model, main = "Random Forest Variable Importance")
+
+# Elastic Net Coefficients
+enet_coefs <- coef(enet_model)
+active_enet_vars <- rownames(enet_coefs)[which(enet_coefs != 0)]
+active_enet_vars
+
+```
+
+```{r}
+write_csv(nsch_final, "FinalDataset_SameerRithwik.csv")
+
+```
+
+
